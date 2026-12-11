@@ -1,5 +1,13 @@
 # Change Log
 
+## 1.0.0-beta06*(2026-12-11)*
+
+- Support accounts upgraded to post-quantum encryption: their ML-DSA-65+Ed25519 /
+  ML-KEM-768+X25519 address keys previously failed to parse and were silently dropped,
+  so listing files failed with "No working decryption method found". Operations involving
+  such keys now go through BouncyCastle's OpenPGP API; classic keys still use PGPainless
+- BouncyCastle upgraded to 1.87 (PGPainless 1.7.7 pinned 1.82, which lacks PQC algorithms)
+
 ## 1.0.0-beta05*(2026-11-15)*
 
 - Optimizations to avoid CAPTCHA login issue

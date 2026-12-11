@@ -55,6 +55,11 @@ kotlin {
             dependencies {
                 implementation(libs.bcrypt)
                 api(libs.pgpainless.core)
+                // PGPainless 1.7.x pins BC 1.82, which predates the post-quantum OpenPGP algorithms
+                // (ML-KEM-768+X25519, ML-DSA-65+Ed25519) Proton issues to upgraded accounts.
+                api(libs.bouncycastle.bcpg)
+                api(libs.bouncycastle.bcprov)
+                api(libs.bouncycastle.bcutil)
             }
         }
         val jvmAndroidTest by creating {

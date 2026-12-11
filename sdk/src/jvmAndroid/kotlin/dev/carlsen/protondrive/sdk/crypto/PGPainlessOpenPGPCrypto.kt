@@ -57,6 +57,14 @@ class PGPainlessOpenPGPCrypto(
     private val serverClock: ServerClock = ServerClock(),
 ) : OpenPGPCrypto {
 
+    /** Handles every operation that involves a post-quantum key - see [needsBcApi]. */
+    private val bcApi = BcOpenPgpApi(now = ::now, verifyNotAfter = { Date(now().time + FUTURE_SIGNATURE_TOLERANCE_MS) })
+
+    private fun needsBcApi(
+        privateKeys: List<PrivateKeyHandle> = emptyList(),
+        publicKeys: List<PublicKeyHandle> = emptyList(),
+    ): Boolean = privateKeys.any { it.needsBcApi } || publicKeys.any { it.needsBcApi }
+
     override fun generatePassphrase(): String {
         val bytes = ByteArray(32)
         SecureRandom().nextBytes(bytes)
@@ -90,6 +98,9 @@ class PGPainlessOpenPGPCrypto(
         encryptionKeys: List<PublicKeyHandle>,
         signingKey: PrivateKeyHandle,
     ): ByteArray {
+        if (needsBcApi(listOf(signingKey), encryptionKeys)) {
+            return bcApi.encrypt(data, encryptionKeys, signingKey, armored = false)
+        }
         val out = ByteArrayOutputStream()
         val encryptionOptions = encryptionOptions()
         encryptionKeys.forEach { encryptionOptions.addRecipient(it.freshPublicKeys()) }
@@ -109,6 +120,10 @@ class PGPainlessOpenPGPCrypto(
         decryptionKey: PrivateKeyHandle,
         verificationKeys: List<PublicKeyHandle>,
     ): DecryptResult {
+        if (needsBcApi(listOf(decryptionKey), verificationKeys)) {
+            val result = bcApi.decrypt(ByteArrayInputStream(data), listOf(decryptionKey), verificationKeys = verificationKeys)
+            return DecryptResult(result.plaintext, result.verified)
+        }
         val options = consumerOptions()
             .addDecryptionKey(decryptionKey.freshUnlockedKeys(), unprotectedProtector)
         verificationKeys.forEach { options.addVerificationCert(it.freshPublicKeys()) }
@@ -129,6 +144,7 @@ class PGPainlessOpenPGPCrypto(
     }
 
     override fun signDetached(data: ByteArray, signingKey: PrivateKeyHandle): ByteArray {
+        if (signingKey.needsBcApi) return bcApi.signDetached(data, signingKey, armored = false)
         val out = ByteArrayOutputStream()
         val signingOptions = signingOptions(signingKey, detached = true)
 
@@ -148,6 +164,9 @@ class PGPainlessOpenPGPCrypto(
         signature: ByteArray,
         verificationKeys: List<PublicKeyHandle>,
     ): VerifyResult {
+        if (needsBcApi(publicKeys = verificationKeys)) {
+            return VerifyResult(bcApi.verifyDetached(data, ByteArrayInputStream(signature), verificationKeys))
+        }
         // forceNonOpenPgpData: `data` is raw signed bytes, but PGPainless sniffs its
         // leading bytes and, if they happen to resemble an OpenPGP packet header
         // (~6% of random 32-byte session keys do), tries to parse them as a message
@@ -169,6 +188,10 @@ class PGPainlessOpenPGPCrypto(
     }
 
     override fun decryptArmoredSessionKey(armoredData: String, decryptionKeys: List<PrivateKeyHandle>): SessionKeyHandle {
+        if (needsBcApi(decryptionKeys)) {
+            val result = bcApi.decrypt(armoredData.byteInputStream(Charsets.UTF_8), decryptionKeys)
+            return requireNotNull(result.sessionKey) { "No session key found in message" }.toSessionKeyHandle()
+        }
         val options = consumerOptions()
         decryptionKeys.forEach { options.addDecryptionKey(it.freshUnlockedKeys(), unprotectedProtector) }
 
@@ -187,6 +210,15 @@ class PGPainlessOpenPGPCrypto(
         sessionKey: SessionKeyHandle,
         verificationKeys: List<PublicKeyHandle>,
     ): DecryptResult {
+        if (needsBcApi(publicKeys = verificationKeys)) {
+            val result = bcApi.decrypt(
+                armoredData.byteInputStream(Charsets.UTF_8),
+                sessionKey = sessionKey,
+                verificationKeys = verificationKeys,
+                detachedSignature = armoredSignature?.byteInputStream(Charsets.UTF_8),
+            )
+            return DecryptResult(result.plaintext, result.verified)
+        }
         val options = consumerOptions().setSessionKey(sessionKey.sessionKey)
         if (armoredSignature != null) {
             options.addVerificationOfDetachedSignatures(armoredSignature.byteInputStream(Charsets.UTF_8))
@@ -209,6 +241,10 @@ class PGPainlessOpenPGPCrypto(
         decryptionKeys: List<PrivateKeyHandle>,
         verificationKeys: List<PublicKeyHandle>,
     ): DecryptResult {
+        if (needsBcApi(decryptionKeys, verificationKeys)) {
+            val result = bcApi.decrypt(armoredData.byteInputStream(Charsets.UTF_8), decryptionKeys, verificationKeys = verificationKeys)
+            return DecryptResult(result.plaintext, result.verified)
+        }
         val options = consumerOptions()
         decryptionKeys.forEach { options.addDecryptionKey(it.freshUnlockedKeys(), unprotectedProtector) }
         verificationKeys.forEach { options.addVerificationCert(it.freshPublicKeys()) }
@@ -230,6 +266,15 @@ class PGPainlessOpenPGPCrypto(
         decryptionKeys: List<PrivateKeyHandle>,
         verificationKeys: List<PublicKeyHandle>,
     ): DecryptResult {
+        if (needsBcApi(decryptionKeys, verificationKeys)) {
+            val result = bcApi.decrypt(
+                armoredData.byteInputStream(Charsets.UTF_8),
+                decryptionKeys,
+                verificationKeys = verificationKeys,
+                detachedSignature = armoredSignature.byteInputStream(Charsets.UTF_8),
+            )
+            return DecryptResult(result.plaintext, result.verified)
+        }
         val options = consumerOptions()
             .addVerificationOfDetachedSignatures(armoredSignature.byteInputStream(Charsets.UTF_8))
         decryptionKeys.forEach { options.addDecryptionKey(it.freshUnlockedKeys(), unprotectedProtector) }
@@ -251,6 +296,9 @@ class PGPainlessOpenPGPCrypto(
         encryptionKeys: List<PublicKeyHandle>,
         signingKey: PrivateKeyHandle,
     ): String {
+        if (needsBcApi(listOf(signingKey), encryptionKeys)) {
+            return bcApi.encrypt(data, encryptionKeys, signingKey, armored = true).toString(Charsets.UTF_8)
+        }
         val out = ByteArrayOutputStream()
         val encryptionOptions = encryptionOptions()
         encryptionKeys.forEach { encryptionOptions.addRecipient(it.freshPublicKeys()) }
@@ -270,6 +318,12 @@ class PGPainlessOpenPGPCrypto(
         encryptionKeys: List<PublicKeyHandle>,
         signingKey: PrivateKeyHandle,
     ): EncryptedDetachedResult {
+        if (needsBcApi(listOf(signingKey), encryptionKeys)) {
+            return EncryptedDetachedResult(
+                armoredData = bcApi.encrypt(data, encryptionKeys, signingKey = null, armored = true).toString(Charsets.UTF_8),
+                armoredSignature = bcApi.signDetached(data, signingKey, armored = true).toString(Charsets.UTF_8),
+            )
+        }
         val out = ByteArrayOutputStream()
         val encryptionOptions = encryptionOptions()
         encryptionKeys.forEach { encryptionOptions.addRecipient(it.freshPublicKeys()) }
@@ -315,8 +369,8 @@ class PGPainlessOpenPGPCrypto(
         val sessionInfo = decryptorFactory.recoverSessionData(packet.algorithm, packet.encSessionKey, packet.version)
 
         // Two layout dimensions, mirroring PGPPublicKeyEncryptedData's own logic:
-        // - Checksum: algorithm-based - every algorithm except native X25519/X448 appends a
-        //   2-byte big-endian sum of the session key bytes.
+        // - Checksum: algorithm-based - every algorithm except native X25519/X448 and the
+        //   ML-KEM composites appends a 2-byte big-endian sum of the session key bytes.
         // - Leading symmetric-algorithm octet: *version*-based - present in v3, removed
         //   entirely in v6 (RFC 9580 moved it to the v2 SEIPD packet, which Drive's bare
         //   ContentKeyPacket doesn't have - Drive session keys are always AES-256, same
@@ -324,8 +378,7 @@ class PGPainlessOpenPGPCrypto(
         //   PKESKs even for classic v4 curve25519Legacy node keys, so real accounts hold
         //   both flavors; misreading a v6 payload's first key byte as the algorithm octet
         //   is exactly what "checksum verification failed" on old files turned out to be.
-        val hasChecksum = packet.algorithm != PublicKeyAlgorithmTags.X25519 &&
-            packet.algorithm != PublicKeyAlgorithmTags.X448
+        val hasChecksum = packet.algorithm !in algorithmsWithoutSessionKeyChecksum
         val hasAlgorithmOctet = packet.version != PublicKeyEncSessionPacket.VERSION_6
 
         val pgpSessionKey = if (hasChecksum) {
@@ -362,6 +415,10 @@ class PGPainlessOpenPGPCrypto(
         // the v6 PKESK ContentKeyPackets [decryptSessionKey] handles). Those packets are
         // routed to a manual BC path; v1 stays on PGPainless, which also handles the
         // partial-length packets [encryptWithSessionKey] emits and inline signatures.
+        if (needsBcApi(publicKeys = verificationKeys)) {
+            val result = bcApi.decrypt(ByteArrayInputStream(data), sessionKey = sessionKey, verificationKeys = verificationKeys)
+            return DecryptResult(result.plaintext, result.verified)
+        }
         if (seipdVersion(data) == SymmetricEncIntegrityPacket.VERSION_2) {
             return decryptSeipdV2WithSessionKey(data, sessionKey, verificationKeys)
         }
@@ -430,6 +487,9 @@ class PGPainlessOpenPGPCrypto(
         armoredSignature: String,
         verificationKeys: List<PublicKeyHandle>,
     ): VerifyResult {
+        if (needsBcApi(publicKeys = verificationKeys)) {
+            return VerifyResult(bcApi.verifyDetached(data, armoredSignature.byteInputStream(Charsets.UTF_8), verificationKeys))
+        }
         // forceNonOpenPgpData: same misclassification hazard as verifyDetached - session
         // keys and manifests are arbitrary binary that can look like a packet header.
         val options = consumerOptions()
@@ -447,6 +507,7 @@ class PGPainlessOpenPGPCrypto(
     }
 
     override fun signArmoredDetached(data: ByteArray, signingKey: PrivateKeyHandle): String {
+        if (signingKey.needsBcApi) return bcApi.signDetached(data, signingKey, armored = true).toString(Charsets.UTF_8)
         val out = ByteArrayOutputStream()
         val signingOptions = signingOptions(signingKey, detached = true)
 
@@ -477,10 +538,14 @@ class PGPainlessOpenPGPCrypto(
         val out = ByteArrayOutputStream()
         val packetOut = BCPGOutputStream(out)
         encryptionKeys.forEach { publicKeyHandle ->
-            val encryptionSubkey = PGPainless.inspectKeyRing(publicKeyHandle.freshPublicKeys())
-                .getEncryptionSubkeys(EncryptionPurpose.ANY)
-                .firstOrNull()
-                ?: throw DecryptionError("No encryption-capable subkey found")
+            val encryptionSubkey = if (publicKeyHandle.needsBcApi) {
+                bcApi.encryptionSubkey(publicKeyHandle)
+            } else {
+                PGPainless.inspectKeyRing(publicKeyHandle.freshPublicKeys())
+                    .getEncryptionSubkeys(EncryptionPurpose.ANY)
+                    .firstOrNull()
+                    ?: throw DecryptionError("No encryption-capable subkey found")
+            }
             val method = JcePublicKeyKeyEncryptionMethodGenerator(encryptionSubkey).setProvider(sharedBouncyCastleProvider)
             packetOut.writePacket(method.generate(builder, sessionKey.rawBytes))
         }
@@ -599,6 +664,14 @@ class PGPainlessOpenPGPCrypto(
 
     private companion object {
         const val FUTURE_SIGNATURE_TOLERANCE_MS = 60_000L
+
+        /** PKESK algorithms whose encrypted payload is the bare session key, with no trailing checksum. */
+        val algorithmsWithoutSessionKeyChecksum = setOf(
+            PublicKeyAlgorithmTags.X25519,
+            PublicKeyAlgorithmTags.X448,
+            PublicKeyAlgorithmTags.MLKEM768_X25519,
+            PublicKeyAlgorithmTags.MLKEM1024_X448,
+        )
 
         /**
          * All PGPainless calls pass [PrivateKeyHandle.freshUnlockedKeys] (protection already

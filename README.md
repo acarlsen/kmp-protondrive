@@ -13,7 +13,7 @@ An unofficial port of the [proton-sdk](https://github.com/ProtonMail/proton-sdk)
 > Per Proton's [SDK usage guidelines](https://github.com/ProtonMail/proton-sdk#usage-guidelines-for-personal-projects), this kind of integration is only sanctioned for **personal, non-commercial use**.
 
 Features:
-* Login with SRP (also with TOTP 2FA)
+* Login with SRP (also with TOTP 2FA and two-password mode)
 * Session persistence, refresh, and logout
 * Browse folders
 * Download file (with block-hash and manifest-signature verification)
@@ -49,7 +49,7 @@ repositories {
 Put in your dependencies block:
 
 ```kotlin
-implementation("dev.carlsen.protondrive:protondrive:1.0.0-beta06")
+implementation("dev.carlsen.protondrive:protondrive:1.0.0-beta07")
 ```
 
 ## How to use
@@ -66,7 +66,9 @@ val loginResult = sdk.login("username", "password")
 if (loginResult.twoFactorRequired) {
     sdk.submitTwoFactorCode("123456")
 }
-val account = sdk.finishLogin("password")!!
+// Accounts in two-password mode need their mailbox password here instead of the login password
+val keyPassword = if (loginResult.mailboxPasswordRequired) "mailbox password" else "password"
+val account = sdk.finishLogin(keyPassword)!!
 
 // ...or resume a previously persisted session instead
 // val account = sdk.restoreSession(savedSession)

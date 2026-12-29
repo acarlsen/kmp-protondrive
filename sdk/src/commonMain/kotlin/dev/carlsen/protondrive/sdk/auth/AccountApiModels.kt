@@ -40,6 +40,8 @@ data class AuthResponse(
     @SerialName("ServerProof") val serverProof: String? = null,
     /** Deprecated alias for `2FA.Enabled`: 0=disabled, 1=OTP, 2=FIDO2, 3=both. Simpler to parse than the nested `"2FA"` object, which would need a `@SerialName` just to be a legal Kotlin identifier at all. */
     @SerialName("TwoFactor") val twoFactor: Int? = null,
+    /** 1=one password for everything, 2=separate login and mailbox passwords. */
+    @SerialName("PasswordMode") val passwordMode: Int? = null,
 )
 
 /** Ports the request/response shapes for POST /core/v4/auth/refresh. */
@@ -92,4 +94,6 @@ data class LoginResult(
     val refreshToken: String?,
     /** True if a second POST /core/v4/auth/2fa call (see [dev.carlsen.protondrive.sdk.auth.ProtonAuth.submitTwoFactorCode]) is required before other endpoints will accept this session. */
     val twoFactorRequired: Boolean,
+    /** True if the account uses two-password mode: [dev.carlsen.protondrive.sdk.ProtonDriveSdk.finishLogin] then needs the separate mailbox password, not the login password. */
+    val mailboxPasswordRequired: Boolean = false,
 )

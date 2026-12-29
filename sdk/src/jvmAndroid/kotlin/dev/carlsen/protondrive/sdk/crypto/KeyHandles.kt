@@ -58,3 +58,7 @@ actual class SessionKeyHandle(val sessionKey: org.pgpainless.util.SessionKey) {
 
 actual fun PrivateKeyHandle.toPublicKeyHandle(): PublicKeyHandle =
     PublicKeyHandle(PGPainless.extractCertificate(secretKeys))
+
+internal actual fun PrivateKeyHandle.requireUnlockable() {
+    freshUnlockedKeys()
+}

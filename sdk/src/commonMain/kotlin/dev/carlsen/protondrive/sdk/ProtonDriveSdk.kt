@@ -122,12 +122,14 @@ class ProtonDriveSdk(
 
     /**
      * Derives the mailbox key password from [password] and resolves the account, completing
-     * [login]. Returns null if no address key could be decrypted with it.
+     * [login]. If [LoginResult.mailboxPasswordRequired], pass the account's mailbox password here
+     * instead of its login password. Returns null if no address key could be decrypted with it -
+     * calling this again with another password doesn't need a new [login].
      */
     suspend fun finishLogin(password: String): ProtonDriveAccount? {
         val currentSession = requireNotNull(session) { "finishLogin() called before login()" }
         val keySalts = auth.fetchKeySalts()
-        val derivedKeyPassword = auth.deriveMailboxPassword(password, keySalts)
+        val derivedKeyPassword = auth.deriveMailboxPassword(password, keySalts, addressKeyProvider.getPrimaryUserKeyId())
         val account = resolveAccount(derivedKeyPassword) ?: return null
 
         keyPassword = derivedKeyPassword

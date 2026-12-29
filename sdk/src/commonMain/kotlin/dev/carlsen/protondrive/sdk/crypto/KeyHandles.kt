@@ -13,3 +13,9 @@ expect class SessionKeyHandle {
 }
 
 expect fun PrivateKeyHandle.toPublicKeyHandle(): PublicKeyHandle
+
+/**
+ * Unlocks the key now, throwing if its passphrase is wrong. [OpenPGPCrypto.decryptKey] defers the
+ * (expensive) unlock to first use, so without this a wrong passphrase only surfaces much later.
+ */
+internal expect fun PrivateKeyHandle.requireUnlockable()

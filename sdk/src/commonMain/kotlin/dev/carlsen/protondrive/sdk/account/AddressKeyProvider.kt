@@ -5,6 +5,7 @@ import dev.carlsen.protondrive.sdk.crypto.OpenPGPCrypto
 import dev.carlsen.protondrive.sdk.crypto.PrivateKeyHandle
 import dev.carlsen.protondrive.sdk.crypto.PublicKeyHandle
 import dev.carlsen.protondrive.sdk.crypto.VerifyStatus
+import dev.carlsen.protondrive.sdk.crypto.requireUnlockable
 import dev.carlsen.protondrive.sdk.crypto.toPublicKeyHandle
 import dev.carlsen.protondrive.sdk.errors.ProtonDriveError
 
@@ -33,6 +34,10 @@ class AddressKeyProvider(
 ) {
     private var cachedUserKeys: List<PrivateKeyHandle>? = null
 
+    /** ID of the primary User Key - its KeySalt is the one the key password is derived with. */
+    suspend fun getPrimaryUserKeyId(): String? =
+        apiService.get<UsersResponse>("core/v4/users").user.keys.maxByOrNull { it.primary }?.id
+
     suspend fun getOwnAddresses(userKeyPassword: String): List<ResolvedAddress> {
         val userKeys = getUserPrivateKeys(userKeyPassword)
         val userPublicKeys = userKeys.map { it.toPublicKeyHandle() }
@@ -58,10 +63,9 @@ class AddressKeyProvider(
         val response = apiService.get<UsersResponse>("core/v4/users")
         val keys = response.user.keys
             .sortedByDescending { it.primary }
-            .mapNotNull { key -> runCatching { crypto.decryptKey(key.privateKey, userKeyPassword) }.getOrNull() }
+            .mapNotNull { key -> runCatching { unlockKey(key.privateKey, userKeyPassword) }.getOrNull() }
 
-        if (keys.isEmpty()) throw ProtonDriveError("No usable User Key could be decrypted")
-        cachedUserKeys = keys
+        if (keys.isNotEmpty()) cachedUserKeys = keys
         return keys
     }
 
@@ -75,7 +79,7 @@ class AddressKeyProvider(
 
         if (key.token == null) {
             // Legacy (non-migrated) account: protected directly by the login key password.
-            return crypto.decryptKey(privateKey, userKeyPassword)
+            return unlockKey(privateKey, userKeyPassword)
         }
 
         val signature = requireNotNull(key.signature) { "Address key ${key.id} has a Token but no Signature" }
@@ -89,6 +93,14 @@ class AddressKeyProvider(
             throw ProtonDriveError("Address key ${key.id} Token signature verification failed")
         }
         val passphrase = result.data.toString(Charsets.UTF_8)
-        return crypto.decryptKey(privateKey, passphrase)
+        return unlockKey(privateKey, passphrase)
     }
+
+    /**
+     * Accounts can hold keys the current password doesn't open (e.g. left inactive by a password
+     * reset). They must be dropped here: handing one to a decryption alongside the good keys fails
+     * the whole operation.
+     */
+    private fun unlockKey(armoredKey: String, passphrase: String): PrivateKeyHandle =
+        crypto.decryptKey(armoredKey, passphrase).also { it.requireUnlockable() }
 }

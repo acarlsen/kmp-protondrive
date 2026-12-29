@@ -58,6 +58,7 @@ class ProtonAuthTest {
         random: SecureRandom,
         password: String,
         private val twoFactorEnabled: Boolean = false,
+        private val passwordMode: Int? = null,
     ) : ProtonDriveHttpClient {
         private val json = Json { ignoreUnknownKeys = true }
         private val rawSalt = ByteArray(10).also { random.nextBytes(it) }
@@ -97,6 +98,7 @@ class ProtonAuthTest {
                             refreshToken = "test-refresh-token",
                             serverProof = Base64.encode(serverProof),
                             twoFactor = if (twoFactorEnabled) 1 else 0,
+                            passwordMode = passwordMode,
                         ),
                     ),
                 )
@@ -137,9 +139,9 @@ class ProtonAuthTest {
         """.trimIndent()
     }
 
-    private fun newAuth(password: String, twoFactorEnabled: Boolean = false): ProtonAuth {
+    private fun newAuth(password: String, twoFactorEnabled: Boolean = false, passwordMode: Int? = null): ProtonAuth {
         val telemetry = FakeTelemetry()
-        val httpClient = FakeAuthServer(SecureRandom(), password, twoFactorEnabled)
+        val httpClient = FakeAuthServer(SecureRandom(), password, twoFactorEnabled, passwordMode)
         val apiService = DriveAPIService(
             telemetry = telemetry,
             sdkEvents = SdkEvents(telemetry),
@@ -174,6 +176,14 @@ class ProtonAuthTest {
     }
 
     @Test
+    fun `reports mailboxPasswordRequired only for two-password mode`() = runTest {
+        for ((mode, expected) in listOf(null to false, 1 to false, 2 to true)) {
+            val result = newAuth("correct-password", passwordMode = mode).loginWithPassword("testuser", "correct-password")
+            assertEquals(expected, result.mailboxPasswordRequired, "PasswordMode $mode")
+        }
+    }
+
+    @Test
     fun `rejects a wrong TOTP code`() = runTest {
         val auth = newAuth("correct-password", twoFactorEnabled = true)
         auth.loginWithPassword("testuser", "correct-password")
@@ -196,6 +206,18 @@ class ProtonAuthTest {
         val keyPassword = auth.deriveMailboxPassword("correct-password", listOf(KeySalt(id = "1", keySalt = salt)))
 
         assertEquals(31, keyPassword.length)
+    }
+
+    @Test
+    fun `deriveMailboxPassword uses the salt belonging to the given user key`() {
+        val auth = newAuth("correct-password")
+        val other = KeySalt(id = "other", keySalt = ProtonSrp.generateKeySalt())
+        val primary = KeySalt(id = "primary", keySalt = ProtonSrp.generateKeySalt())
+
+        assertEquals(
+            auth.deriveMailboxPassword("correct-password", listOf(primary)),
+            auth.deriveMailboxPassword("correct-password", listOf(other, primary), userKeyId = "primary"),
+        )
     }
 
     @Test

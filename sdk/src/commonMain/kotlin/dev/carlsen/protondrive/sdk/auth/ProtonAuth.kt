@@ -73,6 +73,7 @@ class ProtonAuth(private val apiService: DriveAPIService) {
             accessToken = response.accessToken,
             refreshToken = response.refreshToken,
             twoFactorRequired = (response.twoFactor ?: 0) != 0,
+            mailboxPasswordRequired = response.passwordMode == TWO_PASSWORD_MODE,
         )
     }
 
@@ -90,9 +91,13 @@ class ProtonAuth(private val apiService: DriveAPIService) {
      * Derives the passphrase needed to decrypt the user's private key. Call
      * [fetchKeySalts] with an http client already authenticated for the
      * session from [loginWithPassword], then pass the result here.
+     *
+     * Salts are per key, so pass the primary User Key's ID as [userKeyId]; without a match this
+     * falls back to the first salt returned.
      */
-    fun deriveMailboxPassword(password: String, keySalts: List<KeySalt>): String {
-        val salt = keySalts.firstNotNullOfOrNull { it.keySalt }
+    fun deriveMailboxPassword(password: String, keySalts: List<KeySalt>, userKeyId: String? = null): String {
+        val salt = keySalts.firstOrNull { userKeyId != null && it.id == userKeyId }?.keySalt
+            ?: keySalts.firstNotNullOfOrNull { it.keySalt }
             ?: throw ProtonDriveError("No KeySalt returned for this user")
         return ProtonSrp.computeKeyPassword(password.toByteArray(Charsets.UTF_8), salt)
     }
@@ -128,5 +133,9 @@ class ProtonAuth(private val apiService: DriveAPIService) {
      */
     suspend fun logout() {
         apiService.delete<Unit, LogoutResponse>("core/v4/auth")
+    }
+
+    private companion object {
+        const val TWO_PASSWORD_MODE = 2
     }
 }

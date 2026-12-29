@@ -1,5 +1,14 @@
 # Change Log
 
+## 1.0.0-beta07 *(2026-12-29)*
+
+- Fix "checksum mismatch in checksum of 20 bytes" when an account holds keys the current
+  password can't open: such keys are now skipped instead of failing every operation
+- Derive the key password with the primary user key's salt instead of the first one returned
+- `restoreSession`/`finishLogin` return null, as documented, when no user key can be decrypted
+- Support two-password mode: `LoginResult.mailboxPasswordRequired` tells the host to pass the
+  mailbox password to `finishLogin`
+
 ## 1.0.0-beta06*(2026-12-11)*
 
 - Support accounts upgraded to post-quantum encryption: their ML-DSA-65+Ed25519 /

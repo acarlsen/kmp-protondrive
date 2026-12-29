@@ -88,7 +88,8 @@ fun main(args: Array<String>) = runBlocking {
         println("Logged in as $username (UID ${loginResult.uid.take(8)}...)")
 
         println("Deriving mailbox key password and decrypting address keys...")
-        account = sdk.finishLogin(password)
+        val keyPassword = if (loginResult.mailboxPasswordRequired) promptPassword("Mailbox password: ") else password
+        account = sdk.finishLogin(keyPassword)
         requireNotNull(account) { "No address keys could be decrypted for this account" }
         println("Session saved - next run will skip login (use --logout or the 'l' shortcut to clear it).")
     }

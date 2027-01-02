@@ -6,6 +6,7 @@ import dev.carlsen.protondrive.sdk.ProtonDriveTelemetry
 import dev.carlsen.protondrive.sdk.account.ResolvedAddress
 import dev.carlsen.protondrive.sdk.apiService.DriveAPIService
 import dev.carlsen.protondrive.sdk.apiService.ErrorCode
+import dev.carlsen.protondrive.sdk.apiService.NotFoundAPIError
 import dev.carlsen.protondrive.sdk.apiService.isCodeOk
 import dev.carlsen.protondrive.sdk.crypto.DigestAlgorithm
 import dev.carlsen.protondrive.sdk.crypto.EncryptedDetachedResult
@@ -22,11 +23,14 @@ import dev.carlsen.protondrive.sdk.errors.IntegrityError
 import dev.carlsen.protondrive.sdk.errors.NodeWithSameNameExistsValidationError
 import dev.carlsen.protondrive.sdk.errors.ProtonDriveError
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.io.Sink
 import kotlinx.io.Source
 import kotlinx.serialization.json.Json
@@ -45,6 +49,9 @@ private const val FILE_CHUNK_SIZE = 4 * 1024 * 1024
 
 /** Max LinkIDs the `/links` endpoint accepts per request before it rejects with INVALID_REQUIREMENTS. */
 private const val LOAD_LINKS_PAGE_SIZE = 150
+
+/** Upper bound for cleaning up after a failed upload - the API layer keeps retrying while offline, and a failed or cancelled upload must not hang on that. */
+private const val DRAFT_CLEANUP_TIMEOUT_MS = 10_000L
 
 /**
  * A pre-generated thumbnail to upload alongside a file's content in [DriveClient.uploadFile].
@@ -619,6 +626,10 @@ class DriveClient(
      *    digest - mirroring [downloadFile]'s verification the other direction) and XAttr
      *    (size, per-block plaintext sizes, and a whole-file SHA-1 digest).
      *
+     * A draft left at the same name by an earlier interrupted upload is deleted and replaced,
+     * whichever client created it. A real file at that name is never touched: that throws
+     * [NodeWithSameNameExistsValidationError] - use [uploadRevision] to replace its content.
+     *
      * Does not close [source] - same "host owns the resource" rule this SDK already applies
      * to sessions and [downloadFile]'s sink; the caller is responsible for closing it.
      */
@@ -668,21 +679,19 @@ class DriveClient(
             contentKeyPacketSignature = contentKeyPacketSignature,
             signatureAddress = signingEmail,
         )
-        val createResponse = try {
-            apiService.post<CreateFileRequest, CreateFileResponse>("drive/v2/volumes/${parent.volumeId}/files", createRequest)
-        } catch (error: NodeWithSameNameExistsValidationError) {
-            // The server also uses ALREADY_EXISTS (with this message) when a *draft* from an
-            // earlier interrupted upload (e.g. the app was killed mid-upload, before the
-            // revision got committed) is still sitting at this name/hash - it never became a
-            // visible file, so listChildren() won't have surfaced it as a same-named sibling
-            // for the caller to offer "upload as revision" against (see uploadHere() in the
-            // CLI). ConflictLinkID identifies exactly that orphaned draft; trashing it frees
-            // the name/hash for a single retry. A real (committed, visible) same-named file
-            // would instead have been caught by the caller's own pre-upload listing check, so
-            // reaching here at all is itself a signal this is stale debris, not a live file.
-            val conflictLinkId = error.existingNodeUid
-                ?: throw error
-            trashNode(parent.volumeId, conflictLinkId)
+        val createResponse = replacingStaleDraft(
+            deleteDraft = { conflict ->
+                // Only a link without an active revision is a leftover draft. With one it's a
+                // real file, which the caller has to replace through uploadRevision instead.
+                val draftLinkId = conflict.existingNodeUid
+                if (draftLinkId == null || conflict.draftRevisionId == null || conflict.existingRevisionId != null) {
+                    false
+                } else {
+                    deleteDraftFile(parent.volumeId, draftLinkId)
+                    true
+                }
+            },
+        ) {
             apiService.post<CreateFileRequest, CreateFileResponse>("drive/v2/volumes/${parent.volumeId}/files", createRequest)
         }
         val linkId = createResponse.file.id
@@ -701,6 +710,7 @@ class DriveClient(
             thumbnails = thumbnails,
             modificationTime = modificationTime,
             onProgress = onProgress,
+            deleteDraft = { deleteDraftFile(parent.volumeId, linkId) },
         )
 
         return Node(
@@ -736,6 +746,10 @@ class DriveClient(
      * its current ContentKeyPacket, the same way [downloadFile] does) instead of generating
      * new ones, and creating a new *revision* (`POST .../files/{id}/revisions` with
      * `CurrentRevisionID`) rather than a new file. Ports manager.ts's `createDraftRevision()`.
+     *
+     * The server allows one draft revision per file, so a draft left by an earlier interrupted
+     * upload is deleted and replaced, whichever client created it. The file's current content
+     * and version history are not affected.
      */
     suspend fun uploadRevision(
         node: Node,
@@ -771,10 +785,22 @@ class DriveClient(
         val sessionKey = decryptContentSessionKey(file, nodeKey)
 
         val currentRevisionId = requireNotNull(file.activeRevision?.revisionId) { "File ${node.linkId} has no active revision" }
-        val createResponse = apiService.post<CreateRevisionRequest, CreateRevisionResponse>(
-            "drive/v2/volumes/${node.volumeId}/files/${node.linkId}/revisions",
-            CreateRevisionRequest(currentRevisionId = currentRevisionId),
-        )
+        val createResponse = replacingStaleDraft(
+            deleteDraft = { conflict ->
+                val draftRevisionId = conflict.draftRevisionId
+                if (draftRevisionId == null) {
+                    false
+                } else {
+                    deleteDraftRevision(node.volumeId, node.linkId, draftRevisionId)
+                    true
+                }
+            },
+        ) {
+            apiService.post<CreateRevisionRequest, CreateRevisionResponse>(
+                "drive/v2/volumes/${node.volumeId}/files/${node.linkId}/revisions",
+                CreateRevisionRequest(currentRevisionId = currentRevisionId),
+            )
+        }
         val revisionId = createResponse.revision.id
 
         val totalSize = uploadRevisionContent(
@@ -790,6 +816,7 @@ class DriveClient(
             thumbnails = thumbnails,
             modificationTime = modificationTime,
             onProgress = onProgress,
+            deleteDraft = { deleteDraftRevision(node.volumeId, node.linkId, revisionId) },
         )
 
         return node.copy(size = totalSize, modifiedTime = modificationTime.epochSeconds)
@@ -810,10 +837,63 @@ class DriveClient(
     }
 
     /**
-     * Shared by [uploadFile] and [uploadRevision]: fetches the revision's VerificationCode,
-     * uploads any thumbnails, streams [source] in 4 MiB blocks (encrypt, request an upload
-     * URL+token, PUT as `multipart/form-data`), then commits the revision with a manifest
-     * signature and XAttr. Returns the total plaintext content size.
+     * Runs [create], and if it collides with a stale draft lets [deleteDraft] remove that draft
+     * before trying once more. [deleteDraft] returns false when the conflict isn't a draft it
+     * may delete. In that case, or if deleting fails, the original conflict is thrown. Ports
+     * manager.ts's `handleConflictError()`/`handleDraftRevisionConflictError()`, always behaving
+     * as with `overrideExistingDraftByOtherClient` since this SDK doesn't send a ClientUID that
+     * would tell its own drafts apart.
+     */
+    private suspend fun <T> replacingStaleDraft(
+        deleteDraft: suspend (NodeWithSameNameExistsValidationError) -> Boolean,
+        create: suspend () -> T,
+    ): T {
+        val conflict = try {
+            return create()
+        } catch (error: NodeWithSameNameExistsValidationError) {
+            error
+        }
+        val deleted = try {
+            deleteDraft(conflict)
+        } catch (error: ProtonDriveError) {
+            logger.warn("Failed to delete the stale draft on ${conflict.existingNodeUid}: ${error.message}")
+            conflict.addSuppressed(error)
+            false
+        }
+        if (!deleted) throw conflict
+        logger.info("Deleted a stale draft on ${conflict.existingNodeUid}, retrying the upload")
+        return create()
+    }
+
+    /** Permanently deletes a file that only exists as a draft. The server refuses this for links that aren't drafts. Already gone counts as success. */
+    private suspend fun deleteDraftFile(volumeId: String, linkId: String) {
+        val response = apiService.post<LinkIdsRequest, MultiLinkResponse>(
+            "drive/v2/volumes/$volumeId/delete_multiple",
+            LinkIdsRequest(linkIds = listOf(linkId)),
+        )
+        val result = response.responses.firstOrNull { it.linkId == linkId }?.response
+            ?: throw ProtonDriveError("Delete request for draft $linkId returned no result")
+        if (!isCodeOk(result.code) && result.code != ErrorCode.NOT_EXISTS) {
+            throw ProtonDriveError("Failed to delete draft $linkId: ${result.error ?: "code ${result.code}"}")
+        }
+    }
+
+    /** Deletes a draft revision of an existing file. The server refuses this for the active revision. Already gone counts as success. */
+    private suspend fun deleteDraftRevision(volumeId: String, linkId: String, revisionId: String) {
+        try {
+            apiService.requestJson("drive/v2/volumes/$volumeId/files/$linkId/revisions/$revisionId", "DELETE", body = null)
+        } catch (_: NotFoundAPIError) {
+            // Already gone
+        }
+    }
+
+    /**
+     * Shared by [uploadFile] and [uploadRevision]: uploads the content (see [uploadBlocks]), then
+     * commits the revision. Returns the total plaintext content size.
+     *
+     * If the upload fails or is cancelled before the commit, [deleteDraft] is called so the draft
+     * doesn't block the next upload. A failed commit leaves the draft alone: the server may have
+     * committed it without the response getting through. If it didn't, the next upload replaces it.
      */
     private suspend fun uploadRevisionContent(
         volumeId: String,
@@ -828,7 +908,60 @@ class DriveClient(
         thumbnails: List<UploadThumbnail>,
         modificationTime: Instant,
         onProgress: ((uploadedBytes: Long) -> Unit)?,
+        deleteDraft: suspend () -> Unit,
     ): Long {
+        val (commitRequest, totalSize) = try {
+            uploadBlocks(
+                volumeId = volumeId,
+                linkId = linkId,
+                revisionId = revisionId,
+                addressId = addressId,
+                signingKey = signingKey,
+                signingEmail = signingEmail,
+                sessionKey = sessionKey,
+                nodePublicKey = nodePublicKey,
+                source = source,
+                thumbnails = thumbnails,
+                modificationTime = modificationTime,
+                onProgress = onProgress,
+            )
+        } catch (error: Throwable) {
+            try {
+                withContext(NonCancellable) { withTimeout(DRAFT_CLEANUP_TIMEOUT_MS) { deleteDraft() } }
+            } catch (cleanupError: Exception) {
+                logger.warn("Failed to delete draft $linkId after a failed upload: ${cleanupError.message}")
+            }
+            throw error
+        }
+
+        apiService.put<CommitRevisionRequest, CommitRevisionResponse>(
+            "drive/v2/volumes/$volumeId/files/$linkId/revisions/$revisionId",
+            commitRequest,
+        )
+
+        return totalSize
+    }
+
+    /**
+     * Fetches the revision's VerificationCode, uploads any thumbnails, and streams [source] in
+     * 4 MiB blocks (encrypt, request an upload URL+token, PUT as `multipart/form-data`). Returns
+     * the request that commits the revision (manifest signature and XAttr) and the total
+     * plaintext content size.
+     */
+    private suspend fun uploadBlocks(
+        volumeId: String,
+        linkId: String,
+        revisionId: String,
+        addressId: String,
+        signingKey: PrivateKeyHandle,
+        signingEmail: String,
+        sessionKey: SessionKeyHandle,
+        nodePublicKey: PublicKeyHandle,
+        source: Source,
+        thumbnails: List<UploadThumbnail>,
+        modificationTime: Instant,
+        onProgress: ((uploadedBytes: Long) -> Unit)?,
+    ): Pair<CommitRevisionRequest, Long> {
         val verificationData = apiService.get<VerificationDataResponse>(
             "drive/v2/volumes/$volumeId/links/$linkId/revisions/$revisionId/verification",
         )
@@ -923,16 +1056,12 @@ class DriveClient(
             signingKey,
         )
 
-        apiService.put<CommitRevisionRequest, CommitRevisionResponse>(
-            "drive/v2/volumes/$volumeId/files/$linkId/revisions/$revisionId",
-            CommitRevisionRequest(
-                manifestSignature = manifestSignature,
-                signatureAddress = signingEmail,
-                xAttr = armoredXAttr,
-            ),
+        val commitRequest = CommitRevisionRequest(
+            manifestSignature = manifestSignature,
+            signatureAddress = signingEmail,
+            xAttr = armoredXAttr,
         )
-
-        return totalSize
+        return commitRequest to totalSize
     }
 
     /** Reads up to [maxSize] bytes from [source], or `null` at end of stream. May return fewer than [maxSize] bytes only at the very end of the stream. */

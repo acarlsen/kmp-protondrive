@@ -12,14 +12,18 @@ import dev.carlsen.protondrive.sdk.crypto.PGPainlessOpenPGPCrypto
 import dev.carlsen.protondrive.sdk.crypto.hmacSha256
 import dev.carlsen.protondrive.sdk.crypto.toPublicKeyHandle
 import dev.carlsen.protondrive.sdk.errors.NodeWithSameNameExistsValidationError
+import dev.carlsen.protondrive.sdk.errors.ValidationError
 import dev.carlsen.protondrive.sdk.testing.FakeHttpClient
 import dev.carlsen.protondrive.sdk.testing.FakeJsonResponse
 import dev.carlsen.protondrive.sdk.testing.FakeTelemetry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
+import kotlinx.io.Buffer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
+import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -230,65 +234,185 @@ class DriveClientTest {
         assertEquals("some other genuine failure", error.message)
     }
 
-    @Test
-    fun `uploadFile trashes a stale draft on conflict and retries once`() = runTest {
+    private inline fun <reified T> ok(body: T) = FakeJsonResponse(status = 200, body = Json.encodeToJsonElement(body))
+
+    private fun conflictResponse(linkId: String, revisionId: String? = null, draftRevisionId: String? = null) = FakeJsonResponse(
+        status = 422,
+        body = buildJsonObject {
+            put("Code", ErrorCode.ALREADY_EXISTS)
+            put("Error", "Draft revision already exists for this link")
+            put(
+                "Details",
+                buildJsonObject {
+                    put("ConflictLinkID", linkId)
+                    put("ConflictRevisionID", revisionId)
+                    put("ConflictDraftRevisionID", draftRevisionId)
+                },
+            )
+        },
+    )
+
+    private fun deleteResult(linkId: String, code: Int = ErrorCode.OK) =
+        ok(MultiLinkResponse(code = ErrorCode.OK_MANY, responses = listOf(LinkOperationResult(linkId, LinkOperationStatus(code)))))
+
+    private fun createdFile() = ok(CreateFileResponse(ErrorCode.OK, CreatedFileDto(id = "file-1", revisionId = "rev-1")))
+
+    private fun createdRevision() = ok(CreateRevisionResponse(ErrorCode.OK, CreatedRevisionDto(id = "rev-2")))
+
+    /** What an upload of an empty source needs after its draft is created: verification, then commit. */
+    private fun FakeHttpClient.enqueueEmptyUpload() {
+        enqueueResponse(ok(VerificationDataResponse(code = ErrorCode.OK, verificationCode = "AAAA")))
+        enqueueResponse(ok(CommitRevisionResponse(code = ErrorCode.OK)))
+    }
+
+    /** "METHOD path" of every request after the getMyFilesRoot bootstrap. */
+    private fun FakeHttpClient.requestsAfterBootstrap() =
+        jsonRequests.drop(1).map { "${it.method} ${it.url.substringAfter("https://api.example/drive/v2/volumes/$volumeId/")}" }
+
+    /** An existing file "file-1" with active revision "rev-1", as the /links endpoint returns it. */
+    private fun existingFileDetails(root: Node, address: ResolvedAddress): LinkDetails {
+        val signingKey = address.keys.first()
+        val rootPublicKey = root.key!!.toPublicKeyHandle()
+        val passphrase = crypto.generatePassphrase()
+        val fileKey = crypto.generateKey(passphrase)
+        val encryptedPassphrase =
+            crypto.encryptAndSignDetachedArmored(passphrase.toByteArray(Charsets.UTF_8), listOf(rootPublicKey), signingKey)
+        val contentKeyPacket = crypto.encryptSessionKey(crypto.generateSessionKey(), listOf(fileKey.privateKey.toPublicKeyHandle()))
+        return LinkDetails(
+            link = LinkDto(
+                linkId = "file-1",
+                type = NodeType.FILE,
+                parentLinkId = rootLinkId,
+                name = crypto.encryptAndSignArmored("file.txt".toByteArray(Charsets.UTF_8), listOf(rootPublicKey), signingKey),
+                nodeKey = fileKey.armoredKey,
+                nodePassphrase = encryptedPassphrase.armoredData,
+                nodePassphraseSignature = encryptedPassphrase.armoredSignature,
+                signatureEmail = addressEmail,
+            ),
+            file = FileDto(
+                activeRevision = ActiveRevisionDto(revisionId = "rev-1"),
+                contentKeyPacket = Base64.getEncoder().encodeToString(contentKeyPacket),
+            ),
+        )
+    }
+
+    private val existingFile = Node(
+        volumeId = volumeId, linkId = "file-1", name = "file.txt", type = NodeType.FILE, modifiedTime = 0, parentLinkId = rootLinkId,
+    )
+
+    private fun uploadTest(block: suspend (FakeHttpClient, DriveClient, Node, ResolvedAddress) -> Unit) = runTest {
         val (address, bootstrapResponse) = buildRootBootstrap()
         val httpClient = FakeHttpClient()
         httpClient.enqueueResponse(bootstrapResponse)
         val client = newClient(httpClient, address)
-        val root = client.getMyFilesRoot()
+        block(httpClient, client, client.getMyFilesRoot(), address)
+    }
 
-        // The initial create attempt collides with an orphaned draft from an earlier
-        // interrupted upload - the well-known ALREADY_EXISTS code, with the draft's
-        // LinkID in Details.ConflictLinkID (see the try/catch in uploadFile).
-        httpClient.enqueueResponse(
-            FakeJsonResponse(
-                status = 200,
-                body = buildJsonObject {
-                    put("Code", ErrorCode.ALREADY_EXISTS)
-                    put("Error", "Draft revision already exists for this link")
-                    put("Details", buildJsonObject { put("ConflictLinkID", "draft-1") })
-                },
-            ),
-        )
-        // trashNode(draft-1)
-        httpClient.enqueueResponse(
-            FakeJsonResponse(
-                status = 200,
-                body = Json.encodeToJsonElement(
-                    MultiLinkResponse(
-                        code = ErrorCode.OK,
-                        responses = listOf(LinkOperationResult(linkId = "draft-1", response = LinkOperationStatus(code = ErrorCode.OK))),
-                    ),
-                ),
-            ),
-        )
-        // Retried create succeeds.
-        httpClient.enqueueResponse(
-            FakeJsonResponse(
-                status = 200,
-                body = Json.encodeToJsonElement(
-                    CreateFileResponse(code = ErrorCode.OK, file = CreatedFileDto(id = "file-1", revisionId = "rev-1")),
-                ),
-            ),
-        )
-        // uploadRevisionContent: verification, then (no thumbnails/blocks for an empty source) straight to commit.
-        httpClient.enqueueResponse(
-            FakeJsonResponse(
-                status = 200,
-                body = Json.encodeToJsonElement(VerificationDataResponse(code = ErrorCode.OK, verificationCode = "AAAA")),
-            ),
-        )
-        httpClient.enqueueResponse(
-            FakeJsonResponse(status = 200, body = Json.encodeToJsonElement(CommitRevisionResponse(code = ErrorCode.OK))),
-        )
+    @Test
+    fun `uploadFile deletes a stale draft on conflict and retries`() = uploadTest { http, client, root, _ ->
+        http.enqueueResponse(conflictResponse("draft-1", draftRevisionId = "draft-rev"))
+        http.enqueueResponse(deleteResult("draft-1"))
+        http.enqueueResponse(createdFile())
+        http.enqueueEmptyUpload()
 
-        val node = client.uploadFile(root, "file.txt", kotlinx.io.Buffer())
-
-        assertEquals("file-1", node.linkId)
+        assertEquals("file-1", client.uploadFile(root, "file.txt", Buffer()).linkId)
         assertEquals(
-            "drive/v2/volumes/$volumeId/trash_multiple",
-            httpClient.jsonRequests[2].url.substringAfter("https://api.example/"),
+            listOf(
+                "POST files",
+                "POST delete_multiple",
+                "POST files",
+                "GET links/file-1/revisions/rev-1/verification",
+                "PUT files/file-1/revisions/rev-1",
+            ),
+            http.requestsAfterBootstrap(),
         )
+    }
+
+    @Test
+    fun `uploadFile retries when the stale draft is already gone`() = uploadTest { http, client, root, _ ->
+        http.enqueueResponse(conflictResponse("draft-1", draftRevisionId = "draft-rev"))
+        http.enqueueResponse(deleteResult("draft-1", ErrorCode.NOT_EXISTS))
+        http.enqueueResponse(createdFile())
+        http.enqueueEmptyUpload()
+
+        assertEquals("file-1", client.uploadFile(root, "file.txt", Buffer()).linkId)
+    }
+
+    @Test
+    fun `uploadFile never removes a real file with the same name`() = uploadTest { http, client, root, _ ->
+        // A live file, which here also has an unfinished new revision.
+        http.enqueueResponse(conflictResponse("live-1", revisionId = "live-rev", draftRevisionId = "draft-rev"))
+
+        val error = assertFailsWith<NodeWithSameNameExistsValidationError> { client.uploadFile(root, "file.txt", Buffer()) }
+
+        assertEquals("live-1", error.existingNodeUid)
+        assertEquals("live-rev", error.existingRevisionId)
+        assertTrue(error.isUnfinishedUpload)
+        assertEquals(listOf("POST files"), http.requestsAfterBootstrap())
+    }
+
+    @Test
+    fun `uploadFile reports the conflict when the stale draft can't be deleted`() = uploadTest { http, client, root, _ ->
+        http.enqueueResponse(conflictResponse("draft-1", draftRevisionId = "draft-rev"))
+        http.enqueueResponse(deleteResult("draft-1", ErrorCode.NOT_ENOUGH_PERMISSIONS))
+
+        assertFailsWith<NodeWithSameNameExistsValidationError> { client.uploadFile(root, "file.txt", Buffer()) }
+        assertEquals(listOf("POST files", "POST delete_multiple"), http.requestsAfterBootstrap())
+    }
+
+    @Test
+    fun `uploadRevision deletes a stale draft revision on conflict and retries`() = uploadTest { http, client, root, address ->
+        http.enqueueResponse(ok(LoadLinksResponse(ErrorCode.OK, listOf(existingFileDetails(root, address)))))
+        http.enqueueResponse(conflictResponse("file-1", revisionId = "rev-1", draftRevisionId = "draft-rev"))
+        http.enqueueResponse(FakeJsonResponse(status = 200, body = buildJsonObject { put("Code", ErrorCode.OK) }))
+        http.enqueueResponse(createdRevision())
+        http.enqueueEmptyUpload()
+
+        client.uploadRevision(existingFile, root, Buffer())
+
+        assertEquals(
+            listOf(
+                "POST links",
+                "POST files/file-1/revisions",
+                "DELETE files/file-1/revisions/draft-rev",
+                "POST files/file-1/revisions",
+                "GET links/file-1/revisions/rev-2/verification",
+                "PUT files/file-1/revisions/rev-2",
+            ),
+            http.requestsAfterBootstrap(),
+        )
+    }
+
+    @Test
+    fun `a failed uploadFile deletes its own draft`() = uploadTest { http, client, root, _ ->
+        http.enqueueResponse(createdFile())
+        http.enqueueResponse(FakeJsonResponse(status = 422, body = errorBody(ErrorCode.INSUFFICIENT_QUOTA, "Quota exceeded")))
+        http.enqueueResponse(deleteResult("file-1"))
+
+        val error = assertFailsWith<ValidationError> { client.uploadFile(root, "file.txt", Buffer()) }
+
+        assertEquals("Quota exceeded", error.message)
+        assertEquals("POST delete_multiple", http.requestsAfterBootstrap().last())
+    }
+
+    @Test
+    fun `a cancelled uploadRevision deletes its own draft revision`() = uploadTest { http, client, root, address ->
+        http.enqueueResponse(ok(LoadLinksResponse(ErrorCode.OK, listOf(existingFileDetails(root, address)))))
+        http.enqueueResponse(createdRevision())
+        http.enqueueThrow(CancellationException("cancelled"))
+        http.enqueueResponse(FakeJsonResponse(status = 200, body = buildJsonObject { put("Code", ErrorCode.OK) }))
+
+        assertFailsWith<CancellationException> { client.uploadRevision(existingFile, root, Buffer()) }
+        assertEquals("DELETE files/file-1/revisions/rev-2", http.requestsAfterBootstrap().last())
+    }
+
+    @Test
+    fun `a failed commit leaves the draft alone since the server may have committed it`() = uploadTest { http, client, root, _ ->
+        http.enqueueResponse(createdFile())
+        http.enqueueResponse(ok(VerificationDataResponse(code = ErrorCode.OK, verificationCode = "AAAA")))
+        http.enqueueResponse(FakeJsonResponse(status = 422, body = errorBody(ErrorCode.INVALID_VALUE, "Commit failed")))
+
+        assertFailsWith<ValidationError> { client.uploadFile(root, "file.txt", Buffer()) }
+        assertEquals("PUT files/file-1/revisions/rev-1", http.requestsAfterBootstrap().last())
     }
 }

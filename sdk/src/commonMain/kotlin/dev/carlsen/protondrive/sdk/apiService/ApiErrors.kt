@@ -73,7 +73,9 @@ fun apiErrorFactory(
         ErrorCode.ALREADY_EXISTS -> NodeWithSameNameExistsValidationError(
             message,
             code,
-            existingNodeUid = (details as? JsonObject)?.get("ConflictLinkID")?.jsonPrimitive?.contentOrNull,
+            existingNodeUid = details.stringOrNull("ConflictLinkID"),
+            existingRevisionId = details.stringOrNull("ConflictRevisionID"),
+            draftRevisionId = details.stringOrNull("ConflictDraftRevisionID"),
         )
         ErrorCode.INVALID_VALUE,
         ErrorCode.NOT_ENOUGH_PERMISSIONS,
@@ -95,3 +97,6 @@ fun apiErrorFactory(
         else -> APICodeError(message, code, details)
     }
 }
+
+private fun JsonElement?.stringOrNull(key: String): String? =
+    (this as? JsonObject)?.get(key)?.jsonPrimitive?.contentOrNull

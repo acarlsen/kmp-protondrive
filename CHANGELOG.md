@@ -1,5 +1,16 @@
 # Change Log
 
+## 1.0.0-beta08 *(2027-01-02)*
+
+- Fix uploads failing forever with "Draft revision already exists for this link" after an
+  interrupted upload: `uploadRevision` now deletes the stale draft revision and retries
+- `uploadFile` now deletes a stale draft through Proton's draft-deletion endpoint instead of
+  moving it to trash
+- Fix `uploadFile` moving a real file to trash when one with the same name already existed: it
+  now throws `NodeWithSameNameExistsValidationError`
+- A failed or cancelled upload now deletes its own draft
+- `NodeWithSameNameExistsValidationError` exposes `existingRevisionId` and `draftRevisionId`
+
 ## 1.0.0-beta07 *(2026-12-29)*
 
 - Fix "checksum mismatch in checksum of 20 bytes" when an account holds keys the current

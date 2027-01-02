@@ -49,7 +49,7 @@ repositories {
 Put in your dependencies block:
 
 ```kotlin
-implementation("dev.carlsen.protondrive:protondrive:1.0.0-beta07")
+implementation("dev.carlsen.protondrive:protondrive:1.0.0-beta08")
 ```
 
 ## How to use

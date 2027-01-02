@@ -10,6 +10,12 @@
   now throws `NodeWithSameNameExistsValidationError`
 - A failed or cancelled upload now deletes its own draft
 - `NodeWithSameNameExistsValidationError` exposes `existingRevisionId` and `draftRevisionId`
+- Fix creating folders and uploading files randomly failing with "No direct-key signature and no
+  user-id signature found" when the device clock differed even slightly from Proton's: new keys
+  and their self-signatures now get the same date, valid by both clocks
+- New folder/file keys now use the same layout as Proton's own clients (the primary key signs, no
+  separate signing subkey). With the device clock ahead, signatures made by the old signing
+  subkey could not be verified
 
 ## 1.0.0-beta07 *(2026-12-29)*
 

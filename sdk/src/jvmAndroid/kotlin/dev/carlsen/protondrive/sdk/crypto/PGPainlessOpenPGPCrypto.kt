@@ -30,6 +30,7 @@ import org.pgpainless.encryption_signing.EncryptionOptions
 import org.pgpainless.encryption_signing.ProducerOptions
 import org.pgpainless.encryption_signing.SigningOptions
 import org.pgpainless.key.generation.KeySpec
+import org.pgpainless.key.generation.KeySpecBuilder
 import org.pgpainless.key.generation.type.KeyType
 import org.pgpainless.key.generation.type.eddsa_legacy.EdDSALegacyCurve
 import org.pgpainless.key.generation.type.xdh_legacy.XDHLegacySpec
@@ -58,7 +59,7 @@ class PGPainlessOpenPGPCrypto(
 ) : OpenPGPCrypto {
 
     /** Handles every operation that involves a post-quantum key - see [needsBcApi]. */
-    private val bcApi = BcOpenPgpApi(now = ::now, verifyNotAfter = { Date(now().time + FUTURE_SIGNATURE_TOLERANCE_MS) })
+    private val bcApi = BcOpenPgpApi(now = ::now, verifyNotAfter = ::evaluationDate)
 
     private fun needsBcApi(
         privateKeys: List<PrivateKeyHandle> = emptyList(),
@@ -72,19 +73,32 @@ class PGPainlessOpenPGPCrypto(
     }
 
     override fun generateKey(passphrase: String): GeneratedKey {
-        // Same layout as PGPainless' modernKeyRing() template, but dated by the server clock -
-        // a key created "in the future" (device clock ahead) is rejected by the API.
-        val createdAt = now()
+        // Same layout as Proton's own clients: a certifying and signing primary key plus an
+        // encryption subkey. Not PGPainless' modernKeyRing() with its separate signing subkey:
+        // that needs an embedded back-signature, which PGPainless always dates by the device
+        // clock - if that is ahead, nothing the key signs can be verified, by any client.
+        //
+        // Dated by the earlier of the server and device clocks, so it is valid by both: a key
+        // created "in the future" (device clock ahead) is rejected by the API, while PGPainless/BC
+        // evaluate decryption keys at the device clock with no way to override it.
+        val createdAt = minOf(now(), Date())
         val secretKeys: PGPSecretKeyRing = PGPainless.buildKeyRing()
-            .setPrimaryKey(KeySpec.getBuilder(KeyType.EDDSA_LEGACY(EdDSALegacyCurve._Ed25519), KeyFlag.CERTIFY_OTHER).setKeyCreationDate(createdAt))
-            .addSubkey(KeySpec.getBuilder(KeyType.XDH_LEGACY(XDHLegacySpec._X25519), KeyFlag.ENCRYPT_COMMS, KeyFlag.ENCRYPT_STORAGE).setKeyCreationDate(createdAt))
-            .addSubkey(KeySpec.getBuilder(KeyType.EDDSA_LEGACY(EdDSALegacyCurve._Ed25519), KeyFlag.SIGN_DATA).setKeyCreationDate(createdAt))
+            .setPrimaryKey(KeySpec.getBuilder(KeyType.EDDSA_LEGACY(EdDSALegacyCurve._Ed25519), KeyFlag.CERTIFY_OTHER, KeyFlag.SIGN_DATA).buildDated(createdAt))
+            .addSubkey(KeySpec.getBuilder(KeyType.XDH_LEGACY(XDHLegacySpec._X25519), KeyFlag.ENCRYPT_COMMS, KeyFlag.ENCRYPT_STORAGE).buildDated(createdAt))
             .addUserId("Drive key")
             .setPassphrase(Passphrase.fromPassword(passphrase))
             .build()
         val armoredKey = PGPainless.asciiArmor(secretKeys)
         return GeneratedKey(PrivateKeyHandle(secretKeys, passphrase), armoredKey)
     }
+
+    /**
+     * Dates the key *and* its self-signature. Left unset, the self-signature is stamped with the
+     * device clock, and one dated before the key or after the evaluation time doesn't count -
+     * PGPainless then fails with "No direct-key signature and no user-id signature found".
+     */
+    private fun KeySpecBuilder.buildDated(date: Date): KeySpec =
+        setKeyCreationDate(date).build().apply { subpacketGenerator.setSignatureCreationTime(date) }
 
     override fun decryptKey(armoredKey: String, passphrase: String): PrivateKeyHandle {
         val secretKeys = requireNotNull(PGPainless.readKeyRing().secretKeyRing(armoredKey)) {
@@ -541,7 +555,7 @@ class PGPainlessOpenPGPCrypto(
             val encryptionSubkey = if (publicKeyHandle.needsBcApi) {
                 bcApi.encryptionSubkey(publicKeyHandle)
             } else {
-                PGPainless.inspectKeyRing(publicKeyHandle.freshPublicKeys())
+                PGPainless.inspectKeyRing(publicKeyHandle.freshPublicKeys(), evaluationDate())
                     .getEncryptionSubkeys(EncryptionPurpose.ANY)
                     .firstOrNull()
                     ?: throw DecryptionError("No encryption-capable subkey found")
@@ -620,18 +634,24 @@ class PGPainlessOpenPGPCrypto(
     private fun now(): Date = Date(serverClock.now().toEpochMilliseconds())
 
     /**
-     * Signatures are dated by the server clock (PGPainless otherwise stamps `new Date()`), and the
-     * signing key's validity is evaluated at that same instant so a key created at server time
-     * isn't considered "not yet valid" on a device whose clock is behind.
+     * When to evaluate a key's validity: server time plus [CLOCK_TOLERANCE_MS], because the server
+     * clock can step back by up to a second or so on each sync (the HTTP date header has
+     * whole-second resolution), which would make a just-created key "not yet valid".
+     */
+    private fun evaluationDate(): Date = Date(now().time + CLOCK_TOLERANCE_MS)
+
+    /**
+     * Signatures are dated by the server clock (PGPainless otherwise stamps `new Date()`), but
+     * never before the signing key itself - see [evaluationDate] - as that would invalidate them.
      */
     private fun signingOptions(signingKey: PrivateKeyHandle, detached: Boolean): SigningOptions {
-        val createdAt = now()
+        val createdAt = maxOf(now(), signingKey.secretKeys.publicKey.creationTime)
         val setCreationTime = object : BaseSignatureSubpackets.Callback {
             override fun modifyHashedSubpackets(hashedSubpackets: BaseSignatureSubpackets) {
                 hashedSubpackets.setSignatureCreationTime(createdAt)
             }
         }
-        val options = SigningOptions.get().setEvaluationDate(createdAt)
+        val options = SigningOptions.get().setEvaluationDate(evaluationDate())
         val keys = signingKey.freshUnlockedKeys()
         return if (detached) {
             options.addDetachedSignature(unprotectedProtector, keys, null, DocumentSignatureType.BINARY_DOCUMENT, setCreationTime)
@@ -642,16 +662,14 @@ class PGPainlessOpenPGPCrypto(
 
     /** Recipient keys are evaluated at server time - set before any addRecipient(), which evaluates eagerly. */
     private fun encryptionOptions(): EncryptionOptions =
-        EncryptionOptions.encryptCommunications().setEvaluationDate(now())
+        EncryptionOptions.encryptCommunications().setEvaluationDate(evaluationDate())
 
     /**
      * PGPainless rejects signatures created after `verifyNotAfter`, which defaults to the device
-     * clock - so a device running behind would fail fresh signatures from other clients. Use the
-     * server clock instead, plus [FUTURE_SIGNATURE_TOLERANCE_MS] to absorb the HTTP date header's
-     * whole-second resolution.
+     * clock - so a device running behind would fail fresh signatures from other clients.
      */
     private fun consumerOptions(): ConsumerOptions =
-        ConsumerOptions.get().verifyNotAfter(Date(now().time + FUTURE_SIGNATURE_TOLERANCE_MS))
+        ConsumerOptions.get().verifyNotAfter(evaluationDate())
 
     private fun verificationStatus(
         metadata: MessageMetadata,
@@ -663,7 +681,7 @@ class PGPainlessOpenPGPCrypto(
     }
 
     private companion object {
-        const val FUTURE_SIGNATURE_TOLERANCE_MS = 60_000L
+        const val CLOCK_TOLERANCE_MS = 60_000L
 
         /** PKESK algorithms whose encrypted payload is the bare session key, with no trailing checksum. */
         val algorithmsWithoutSessionKeyChecksum = setOf(

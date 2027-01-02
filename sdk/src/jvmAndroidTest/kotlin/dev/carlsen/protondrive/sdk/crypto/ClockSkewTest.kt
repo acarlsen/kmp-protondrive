@@ -10,6 +10,8 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 /**
@@ -91,5 +93,90 @@ class ClockSkewTest {
 
         assertContentEquals(data, decrypted.data)
         assertEquals(VerifyStatus.OK, decrypted.verified)
+    }
+
+    /**
+     * Unlike [device], which fakes the device clock, this moves the *server* away from the real
+     * clock - the only way to also skew the `new Date()` calls inside PGPainless/BouncyCastle.
+     */
+    private fun realDevice(serverOffset: Duration): OpenPGPCrypto =
+        PGPainlessOpenPGPCrypto(ServerClock().apply { update(Clock.System.now() + serverOffset) })
+
+    /**
+     * What creating a folder/file and then reading it back does with the freshly generated node key.
+     * [verifies] is false when the device clock is behind: PGPainless then reports any fresh
+     * signature as not yet valid, whatever `verifyNotAfter` says.
+     */
+    private fun assertNewKeyIsUsable(crypto: OpenPGPCrypto, what: String, verifies: Boolean) {
+        val generated = crypto.generateKey("pass")
+        val key = crypto.decryptKey(generated.armoredKey, "pass")
+        val publicKey = key.toPublicKeyHandle()
+
+        val hashKey = crypto.encryptAndSignArmored(data, listOf(publicKey), key)
+        val decrypted = crypto.decryptArmoredAndVerify(hashKey, listOf(key), listOf(publicKey))
+        assertContentEquals(data, decrypted.data, what)
+        if (verifies) assertEquals(VerifyStatus.OK, decrypted.verified, what)
+
+        val sessionKey = crypto.generateSessionKey()
+        val contentKeyPacket = crypto.encryptSessionKey(sessionKey, listOf(publicKey))
+        assertContentEquals(sessionKey.rawBytes, crypto.decryptSessionKey(contentKeyPacket, listOf(key)).rawBytes, what)
+        val signature = crypto.signArmoredDetached(sessionKey.rawBytes, key)
+        if (verifies) {
+            assertEquals(VerifyStatus.OK, crypto.verifyArmoredDetached(sessionKey.rawBytes, signature, listOf(publicKey)).verified, what)
+        }
+    }
+
+    @Test
+    fun `new keys are usable right away when the device clock is ahead`() {
+        listOf((-1).hours, (-5).seconds, (-1200).milliseconds).forEach { assertNewKeyIsUsable(realDevice(it), "server offset $it", verifies = true) }
+    }
+
+    @Test
+    fun `new keys are usable right away when the device clock is behind`() {
+        listOf(1.hours, 5.seconds, 1200.milliseconds).forEach { assertNewKeyIsUsable(realDevice(it), "server offset $it", verifies = false) }
+    }
+
+    @Test
+    fun `new keys are never dated after the server or device clock`() {
+        listOf((-1).hours, 1.hours).forEach { offset ->
+            val key = realDevice(offset).generateKey("pass").privateKey.secretKeys
+            val latest = System.currentTimeMillis() + minOf(offset, Duration.ZERO).inWholeMilliseconds
+            key.publicKeys.forEach { publicKey ->
+                assertTrue(publicKey.creationTime.time <= latest, "key creation time, server offset $offset")
+                publicKey.signatures.forEach { sig ->
+                    assertEquals(publicKey.creationTime, (sig as PGPSignature).creationTime, "self-signature, server offset $offset")
+                }
+            }
+        }
+    }
+
+    /** Every response re-syncs the clock from a whole-second header, so it can step back between two operations. */
+    @Test
+    fun `server clock stepping back after key generation`() {
+        val clock = ServerClock()
+        val crypto = PGPainlessOpenPGPCrypto(clock)
+        val key = crypto.generateKey("pass").privateKey
+        val publicKey = key.toPublicKeyHandle()
+        clock.update(Clock.System.now() - 1500.milliseconds)
+
+        val message = crypto.encryptAndSignArmored(data, listOf(publicKey), key)
+
+        assertEquals(VerifyStatus.OK, crypto.decryptArmoredAndVerify(message, listOf(key), listOf(publicKey)).verified)
+    }
+
+    /** Accounts with a post-quantum address key encrypt to and sign for classic node keys through [BcOpenPgpApi]. */
+    @Test
+    fun `new keys are usable alongside post-quantum keys`() {
+        listOf((-1).hours, 1.hours).forEach { offset ->
+            val crypto = realDevice(offset)
+            val pqcKey = crypto.decryptKey(PqcFixtures.ARMORED_KEY, PqcFixtures.PASSPHRASE)
+            val nodeKey = crypto.generateKey("pass").privateKey
+
+            val message = crypto.encryptAndSignArmored(data, listOf(nodeKey.toPublicKeyHandle()), pqcKey)
+
+            val decrypted = crypto.decryptArmoredAndVerify(message, listOf(nodeKey), listOf(pqcKey.toPublicKeyHandle()))
+            assertContentEquals(data, decrypted.data, "server offset $offset")
+            assertEquals(VerifyStatus.OK, decrypted.verified, "server offset $offset")
+        }
     }
 }
